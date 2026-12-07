@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { ArrowRight, ExternalLink, Link2, Network, Plus, Save, Tag, Trash2, X } from 'lucide-react'
 import type { Credit, Person, Title, TitleDraft, TitleLink, WatchStatus } from '../types'
 import { Artwork } from './Artwork'
+import { WikimediaSources } from './WikimediaSources'
 
 const empty: TitleDraft = {
   name: '', type: 'series', year: new Date().getFullYear(), status: 'watchlist',
@@ -99,6 +100,7 @@ export function TitleForm({ title, titles, people, credits, tags, titleLinks, on
           </div>
           <div className="field"><label>Poster image URL</label><input type={draft.posterUrl.startsWith('/api/images/') ? 'text' : 'url'} value={draft.posterUrl} onChange={(e) => field('posterUrl', e.target.value)} placeholder="https://..." /></div>
           <div className="field"><label>AsianWiki URL</label><div className="input-action"><input type="url" value={draft.asianwikiUrl} onChange={(e) => field('asianwikiUrl', e.target.value)} placeholder="https://asianwiki.com/..." />{draft.asianwikiUrl && <a href={draft.asianwikiUrl} target="_blank" rel="noreferrer" aria-label="Open AsianWiki"><ExternalLink /></a>}</div></div>
+          {title?.wikidataId && <WikimediaSources qid={title.wikidataId} articles={title.wikimediaArticles} />}
           <div className="field"><label>Notes & review</label><textarea rows={5} value={draft.notes} onChange={(e) => field('notes', e.target.value)} placeholder="What worked, favorite moments, whether you'd rewatch..." /></div>
 
           {title && <TitleActions className="drawer-actions drawer-actions-before-cast" onDelete={onDelete} saving={saving} />}

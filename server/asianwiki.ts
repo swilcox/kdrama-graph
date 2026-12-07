@@ -3,6 +3,8 @@ import * as cheerio from 'cheerio'
 const BASE = 'https://asianwiki.com'
 const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/125 Safari/537.36 SceneMap/0.1'
 
+export class AsianWikiBlockedError extends Error {}
+
 export type AsianWikiPreview = {
   sourceUrl: string
   name: string
@@ -32,7 +34,11 @@ export async function previewAsianWiki(inputUrl: string, savedHtml?: string): Pr
     headers: { 'User-Agent': USER_AGENT, Accept: 'text/html,application/xhtml+xml' },
     signal: AbortSignal.timeout(20_000),
   })
-  if (response.status === 403) throw new Error('AsianWiki blocked the automatic request (HTTP 403). Open the page in your browser, save it as HTML, and use “Preview saved HTML” below.')
+  if (response.status === 403 || response.headers.get('cf-mitigated') === 'challenge') {
+    await response.body?.cancel()
+    const reason = response.status === 403 ? 'AsianWiki blocked the automatic request (HTTP 403).' : 'AsianWiki returned a browser challenge.'
+    throw new AsianWikiBlockedError(`${reason} Save the complete page in your browser and use “Preview saved HTML” below.`)
+  }
   if (!response.ok) throw new Error(`AsianWiki returned HTTP ${response.status}`)
   const html = await response.text()
   return parseAsianWikiHtml(html, sourceUrl)
@@ -53,7 +59,7 @@ export function parseAsianWikiHtml(html: string, sourceUrl: string, savedPage = 
   const imageUrl = (path: string) => savedPage && path && !/^(https?:|data:|\/)/i.test(path) ? path : absolute(path)
   const $ = cheerio.load(html)
   if ($('#cf-error-details, #challenge-form').length || /Attention Required!|Just a moment/i.test($('title').text())) {
-    throw new Error('This is an AsianWiki protection page. Open the title in your browser until its cast is visible, save it as HTML, and use “Preview saved HTML” below.')
+    throw new AsianWikiBlockedError('This is an AsianWiki protection page. Open the title in your browser until its cast is visible, save it as HTML, and use “Preview saved HTML” below.')
   }
   // Browsers may turn actor links into absolute URLs when saving a page.
   $('a[href]').each((_, element) => {
