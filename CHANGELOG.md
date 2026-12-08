@@ -3,6 +3,13 @@
 All notable changes to Scene Map are documented in this file. Releases follow
 [Semantic Versioning](https://semver.org/) and are managed by Release Please.
 
+## [0.5.0](https://github.com/swilcox/kdrama-graph/compare/v0.4.2...v0.5.0) (2026-12-08)
+
+
+### Features
+
+* add Wikimedia imports and preserve local artwork ([#37](https://github.com/swilcox/kdrama-graph/issues/37)) ([a712ea5](https://github.com/swilcox/kdrama-graph/commit/a712ea5adcec74de0ee873464f5ae0a32cc4ccf2))
+
 ## [0.4.2](https://github.com/swilcox/kdrama-graph/compare/v0.4.1...v0.4.2) (2026-09-07)
 
 
