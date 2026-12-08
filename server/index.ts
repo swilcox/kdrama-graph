@@ -4,10 +4,14 @@ import { resolve } from 'node:path'
 import { z } from 'zod'
 import {
   closeDatabase, createPerson, createTitle, createTitleLink, databaseHealth, deleteCredit, deleteTitle, deleteTitleLink,
-  getImage, getSnapshot, importAsianWiki, setCredit, storeImage, updatePerson, updateTitle,
+  attachArtwork, copyArtworkCredit, getArtworkUrl, getImage, getSnapshot, hasArtworkCredit, hasStoredArtwork,
+  importAsianWiki, importWikimedia, setCredit, storeImage, updatePerson, updateTitle,
 } from './db.js'
-import { previewAsianWiki } from './asianwiki.js'
-import { imageContentType } from './images.js'
+import { AsianWikiBlockedError, previewAsianWiki } from './asianwiki.js'
+import { ArtworkDownloadError, downloadArtwork, imageContentType } from './images.js'
+import { asianWikiImageUrl, commonsImageUrl } from './artwork-source.js'
+import { previewWikimedia, WikimediaError } from './wikimedia.js'
+import { wikimediaPreviewSchema } from './wikimedia-types.js'
 
 const app = express()
 const port = Number(process.env.PORT || 8787)
@@ -60,6 +64,28 @@ app.get('/api/images/:id', (req, res) => {
   res.set({ 'Content-Type': image.content_type, 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' })
   res.send(Buffer.from(image.data))
 })
+app.post('/api/artwork/save', route(z.object({
+  kind: z.enum(['title', 'person']), id: z.number().int().positive(),
+  expectedUrl: z.string(), imageUrl: z.string().optional(),
+}), async ({ kind, id, expectedUrl, imageUrl }) => {
+  const current = getArtworkUrl(kind, id)
+  if (current === undefined) throw new ArtworkDownloadError('This library entry no longer exists.', 404)
+  if (current !== expectedUrl) throw new ArtworkDownloadError('This artwork changed. Try again with the latest library data.', 409)
+  let url = imageUrl
+  if (url !== undefined) {
+    if (!hasStoredArtwork(url)) throw new ArtworkDownloadError('This image file has not been saved.', 400)
+  } else {
+    const asianWiki = asianWikiImageUrl(current)
+    const remote = asianWiki ?? (hasArtworkCredit(current) ? commonsImageUrl(current) : null)
+    if (!remote) throw new ArtworkDownloadError('Choose an image file to save this artwork.', 400)
+    const { data, contentType } = await downloadArtwork(remote, asianWiki ? 'AsianWiki' : 'Wikimedia Commons')
+    if (getArtworkUrl(kind, id) !== current) throw new ArtworkDownloadError('This artwork changed during the download. Try again with the latest library data.', 409)
+    url = storeImage(data, contentType)
+  }
+  if (!attachArtwork(kind, id, expectedUrl, url)) throw new ArtworkDownloadError('This artwork changed. Try again with the latest library data.', 409)
+  if (imageUrl === undefined) copyArtworkCredit(current, url)
+  return { url }
+}))
 app.post('/api/titles', route(titleSchema, (body) => ({ id: createTitle(body) })))
 app.put('/api/titles/:id', route(titleSchema, (body, req) => {
   updateTitle(Number(req.params.id), body)
@@ -106,6 +132,13 @@ app.post('/api/import/asianwiki', route(z.object({
   status: z.enum(['watchlist', 'watching', 'completed', 'paused', 'dropped']),
   castLimit: z.number().int().min(1).max(500),
 }), (body) => importAsianWiki(body.preview, body.status, body.castLimit)))
+app.post('/api/import/wikimedia/preview', route(z.object({ input: z.string().trim().min(1).max(1500) }),
+  (body) => previewWikimedia(body.input)))
+app.post('/api/import/wikimedia', route(z.object({
+  preview: wikimediaPreviewSchema,
+  status: z.enum(['watchlist', 'watching', 'completed', 'paused', 'dropped']),
+  castLimit: z.number().int().min(0).max(100),
+}), (body) => importWikimedia(body.preview, body.status, body.castLimit)))
 
 const dist = resolve('dist')
 if (existsSync(dist)) {
@@ -114,6 +147,9 @@ if (existsSync(dist)) {
 }
 
 app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (error instanceof AsianWikiBlockedError) return res.status(403).json({ error: error.message })
+  if (error instanceof ArtworkDownloadError) return res.status(error.status).json({ error: error.message })
+  if (error instanceof WikimediaError) return res.status(error.status).json({ error: error.message })
   if (error && typeof error === 'object' && 'type' in error && error.type === 'entity.too.large') {
     return res.status(413).json({ error: 'The selected file is too large. HTML is limited to 2 MB and each image to 5 MB.' })
   }

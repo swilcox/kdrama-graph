@@ -1,3 +1,5 @@
+import type { ArtworkCredit, WikimediaArticle } from '../server/wikimedia-types.js'
+
 export type WatchStatus = 'watchlist' | 'watching' | 'completed' | 'paused' | 'dropped'
 
 export type Title = {
@@ -15,6 +17,8 @@ export type Title = {
   tags: string[]
   castCount: number
   updatedAt: string
+  wikidataId?: string
+  wikimediaArticles?: WikimediaArticle[]
 }
 
 export type Person = {
@@ -25,6 +29,8 @@ export type Person = {
   notes: string
   favorite: boolean
   titleCount: number
+  wikidataId?: string
+  artworkCredit?: ArtworkCredit
 }
 
 export type Credit = {
@@ -50,8 +56,8 @@ export type TitleLink = {
 
 export type Snapshot = { titles: Title[]; people: Person[]; credits: Credit[]; tags: string[]; titleLinks: TitleLink[] }
 
-export type TitleDraft = Omit<Title, 'id' | 'castCount' | 'updatedAt'>
-export type PersonDraft = Omit<Person, 'id' | 'titleCount'>
+export type TitleDraft = Omit<Title, 'id' | 'castCount' | 'updatedAt' | 'wikidataId' | 'wikimediaArticles'>
+export type PersonDraft = Omit<Person, 'id' | 'titleCount' | 'wikidataId' | 'artworkCredit'>
 
 export type AsianWikiPreview = {
   sourceUrl: string

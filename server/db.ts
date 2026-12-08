@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
+import { localArtworkId, type ArtworkKind } from './artwork-source.js'
+import type { ArtworkCredit, WikimediaArticle, WikimediaCast, WikimediaPreview } from './wikimedia-types.js'
 
 export type TitleInput = {
   name: string
@@ -86,6 +88,22 @@ db.exec(`
     note TEXT NOT NULL DEFAULT '',
     CHECK(source_title_id != target_title_id)
   );
+  CREATE TABLE IF NOT EXISTS wikimedia_titles (
+    title_id INTEGER PRIMARY KEY REFERENCES titles(id) ON DELETE CASCADE,
+    qid TEXT NOT NULL UNIQUE,
+    articles TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS wikimedia_people (
+    person_id INTEGER PRIMARY KEY REFERENCES people(id) ON DELETE CASCADE,
+    qid TEXT NOT NULL UNIQUE
+  );
+  CREATE TABLE IF NOT EXISTS artwork_credits (
+    url TEXT PRIMARY KEY,
+    file_url TEXT NOT NULL,
+    author TEXT NOT NULL,
+    license TEXT NOT NULL,
+    license_url TEXT
+  );
 `)
 
 const creditColumns = db.prepare('PRAGMA table_info(credits)').all() as Array<{ name: string }>
@@ -148,8 +166,9 @@ function seed() {
 }
 
 const titleSelect = `
-  SELECT t.*, COUNT(c.id) AS cast_count
+  SELECT t.*, COUNT(c.id) AS cast_count, w.qid AS wikidata_id, w.articles
   FROM titles t LEFT JOIN credits c ON c.title_id = t.id
+  LEFT JOIN wikimedia_titles w ON w.title_id = t.id
   GROUP BY t.id ORDER BY t.updated_at DESC, t.name
 `
 
@@ -167,8 +186,10 @@ export function getSnapshot() {
   })
   const titles = db.prepare(titleSelect).all().map((row: any) => ({ ...mapTitle(row), tags: tagsByTitle.get(row.id) || [] }))
   const people = db.prepare(`
-    SELECT p.*, COUNT(c.id) AS title_count
+    SELECT p.*, COUNT(c.id) AS title_count, w.qid AS wikidata_id, a.file_url, a.author, a.license, a.license_url
     FROM people p LEFT JOIN credits c ON c.person_id = p.id
+    LEFT JOIN wikimedia_people w ON w.person_id = p.id
+    LEFT JOIN artwork_credits a ON a.url = p.photo_url
     GROUP BY p.id ORDER BY p.name
   `).all().map(mapPerson)
   const credits = db.prepare(`
@@ -290,6 +311,123 @@ export function getImage(id: string) {
   return db.prepare('SELECT content_type, data FROM images WHERE id = ?').get(id) as { content_type: string; data: Uint8Array } | undefined
 }
 
+export function hasStoredArtwork(url: string) {
+  const id = localArtworkId(url)
+  return !!id && !!db.prepare('SELECT 1 FROM images WHERE id = ?').get(id)
+}
+
+export function getArtworkUrl(kind: ArtworkKind, id: number) {
+  const sql = kind === 'title' ? 'SELECT poster_url AS url FROM titles WHERE id = ?' : 'SELECT photo_url AS url FROM people WHERE id = ?'
+  return (db.prepare(sql).get(id) as { url: string } | undefined)?.url
+}
+
+export function attachArtwork(kind: ArtworkKind, id: number, expectedUrl: string, url: string) {
+  const sql = kind === 'title'
+    ? 'UPDATE titles SET poster_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND poster_url = ?'
+    : 'UPDATE people SET photo_url = ? WHERE id = ? AND photo_url = ?'
+  return db.prepare(sql).run(url, id, expectedUrl).changes === 1
+}
+
+export function hasArtworkCredit(url: string) {
+  return !!db.prepare('SELECT 1 FROM artwork_credits WHERE url = ?').get(url)
+}
+
+export function copyArtworkCredit(source: string, target: string) {
+  db.prepare(`INSERT OR IGNORE INTO artwork_credits (url, file_url, author, license, license_url)
+    SELECT ?, file_url, author, license, license_url FROM artwork_credits WHERE url = ?`).run(target, source)
+}
+
+function storeArtworkCredit(url: string, credit: ArtworkCredit) {
+  db.prepare('INSERT OR IGNORE INTO artwork_credits (url, file_url, author, license, license_url) VALUES (?, ?, ?, ?, ?)')
+    .run(url, credit.fileUrl, credit.author, credit.license, credit.licenseUrl)
+}
+
+type IdRow = { id: number }
+const matchingNames = (name: string, aliases: string[]) => [...new Set([name, ...aliases].map((name) => name.toLowerCase()))]
+const placeholders = (values: string[]) => values.map(() => '?').join(', ')
+
+function matchWikimediaTitle(preview: WikimediaPreview) {
+  const known = db.prepare('SELECT title_id AS id FROM wikimedia_titles WHERE qid = ?').get(preview.qid) as IdRow | undefined
+  if (known || preview.year === null) return known
+  const names = matchingNames(preview.name, preview.aliases)
+  const matches = db.prepare(`SELECT t.id FROM titles t LEFT JOIN wikimedia_titles w ON w.title_id = t.id
+    WHERE w.title_id IS NULL AND t.type = ? AND (t.year = ? OR t.year IS NULL)
+      AND lower(t.name) IN (${placeholders(names)}) LIMIT 2`).all(preview.type, preview.year, ...names) as IdRow[]
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+function matchWikimediaPerson(member: WikimediaCast, nameOwners: Map<string, Set<string>>) {
+  const known = db.prepare('SELECT person_id AS id FROM wikimedia_people WHERE qid = ?').get(member.qid) as IdRow | undefined
+  if (known) return known
+  const names = matchingNames(member.name, member.aliases).filter((name) => nameOwners.get(name)?.size === 1)
+  if (!names.length) return undefined
+  const matches = db.prepare(`SELECT p.id, w.qid FROM people p LEFT JOIN wikimedia_people w ON w.person_id = p.id
+    WHERE lower(p.name) IN (${placeholders(names)}) LIMIT 2`).all(...names) as Array<IdRow & { qid: string | null }>
+  if (matches.length !== 1) return undefined
+  return matches[0].qid ? undefined : matches[0]
+}
+
+function createWikimediaPerson(member: WikimediaCast) {
+  const inUse = db.prepare('SELECT 1 FROM people WHERE name = ? COLLATE NOCASE')
+  let name = member.name
+  for (let suffix = 1; inUse.get(name); suffix++) {
+    const tag = suffix === 1 ? member.qid : `${member.qid}, ${suffix}`
+    name = `${member.name.slice(0, 120 - tag.length - 3)} (${tag})`
+  }
+  return createPerson({ name, photoUrl: member.photo?.url })
+}
+
+export function importWikimedia(preview: WikimediaPreview, status: TitleInput['status'], castLimit: number) {
+  db.exec('BEGIN')
+  try {
+    const matchedTitle = matchWikimediaTitle(preview)
+    const titleId = matchedTitle?.id ?? createTitle({ ...preview, status })
+    if (matchedTitle) {
+      db.prepare(`UPDATE titles SET year=COALESCE(year, ?), episodes_total=COALESCE(episodes_total, ?),
+        updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(preview.year, preview.episodesTotal, titleId)
+    }
+    const previous = db.prepare('SELECT articles FROM wikimedia_titles WHERE title_id = ?').get(titleId) as { articles: string } | undefined
+    const articles = new Map<string, WikimediaArticle>()
+    for (const article of [...(previous ? JSON.parse(previous.articles) as WikimediaArticle[] : []), ...preview.articles]) {
+      const known = articles.get(article.language)
+      if (!known || known.revision <= article.revision) articles.set(article.language, article)
+    }
+    db.prepare(`INSERT INTO wikimedia_titles (title_id, qid, articles) VALUES (?, ?, ?)
+      ON CONFLICT(title_id) DO UPDATE SET articles=excluded.articles`).run(titleId, preview.qid, JSON.stringify([...articles.values()]))
+
+    const nameOwners = new Map<string, Set<string>>()
+    for (const member of preview.cast) for (const name of matchingNames(member.name, member.aliases)) {
+      const owners = nameOwners.get(name) ?? new Set<string>()
+      owners.add(member.qid)
+      nameOwners.set(name, owners)
+    }
+    let peopleCreated = 0
+    let creditsCreated = 0
+    const linkPerson = db.prepare('INSERT OR IGNORE INTO wikimedia_people (person_id, qid) VALUES (?, ?)')
+    const linkCredit = db.prepare(`INSERT INTO credits (title_id, person_id, character_name, role, billing_order)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(title_id, person_id) DO NOTHING`)
+    const fillCharacter = db.prepare("UPDATE credits SET character_name=? WHERE title_id=? AND person_id=? AND character_name=''")
+    for (const member of preview.cast.slice(0, castLimit)) {
+      const matchedPerson = matchWikimediaPerson(member, nameOwners)
+      const personId = matchedPerson?.id ?? createWikimediaPerson(member)
+      if (!matchedPerson) peopleCreated++
+      linkPerson.run(personId, member.qid)
+      if (member.photo) {
+        if (matchedPerson) attachArtwork('person', personId, '', member.photo.url)
+        if (getArtworkUrl('person', personId) === member.photo.url) storeArtworkCredit(member.photo.url, member.photo.credit)
+      }
+      const inserted = linkCredit.run(titleId, personId, member.characterName, member.role, member.billingOrder)
+      if (inserted.changes) creditsCreated++
+      else if (member.characterName) fillCharacter.run(member.characterName, titleId, personId)
+    }
+    db.exec('COMMIT')
+    return { titleId, created: !matchedTitle, peopleCreated, creditsCreated }
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
 export function importAsianWiki(preview: {
   sourceUrl: string
   name: string
@@ -302,13 +440,14 @@ export function importAsianWiki(preview: {
   db.exec('BEGIN')
   try {
     const existingTitle = db.prepare(`
-      SELECT id FROM titles WHERE asianwiki_url = ? OR (lower(name) = lower(?) AND year IS ?)
+      SELECT id, poster_url FROM titles WHERE asianwiki_url = ? OR (lower(name) = lower(?) AND year IS ?)
       ORDER BY asianwiki_url = ? DESC LIMIT 1
-    `).get(preview.sourceUrl, preview.name, preview.year, preview.sourceUrl) as { id: number } | undefined
-    let titleId = existingTitle?.id
-    if (titleId) {
+    `).get(preview.sourceUrl, preview.name, preview.year, preview.sourceUrl) as { id: number; poster_url: string } | undefined
+    let titleId: number
+    if (existingTitle) {
+      titleId = existingTitle.id
       db.prepare(`UPDATE titles SET name=?, type=?, year=?, episodes_total=?, poster_url=?, asianwiki_url=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`)
-        .run(preview.name, preview.type, preview.year, preview.episodesTotal, preview.posterUrl, preview.sourceUrl, titleId)
+        .run(preview.name, preview.type, preview.year, preview.episodesTotal, importedArtwork(existingTitle.poster_url, preview.posterUrl), preview.sourceUrl, titleId)
     } else {
       titleId = createTitle({
         name: preview.name, type: preview.type, year: preview.year, status,
@@ -321,17 +460,18 @@ export function importAsianWiki(preview: {
     let creditsCreated = 0
     for (const castMember of preview.cast.slice(0, castLimit)) {
       const existingPerson = db.prepare(`
-        SELECT id FROM people WHERE asianwiki_url = ? OR lower(name) = lower(?)
+        SELECT id, photo_url FROM people WHERE asianwiki_url = ? OR lower(name) = lower(?)
         ORDER BY asianwiki_url = ? DESC LIMIT 1
-      `).get(castMember.asianwikiUrl, castMember.name, castMember.asianwikiUrl) as { id: number } | undefined
-      let personId = existingPerson?.id
-      if (!personId) {
+      `).get(castMember.asianwikiUrl, castMember.name, castMember.asianwikiUrl) as { id: number; photo_url: string } | undefined
+      let personId: number
+      if (!existingPerson) {
         personId = createPerson(castMember)
         peopleCreated++
       } else {
-        db.prepare(`UPDATE people SET photo_url=CASE WHEN ? != '' THEN ? ELSE photo_url END,
+        personId = existingPerson.id
+        db.prepare(`UPDATE people SET photo_url=?,
           asianwiki_url=CASE WHEN ? != '' THEN ? ELSE asianwiki_url END WHERE id=?`)
-          .run(castMember.photoUrl, castMember.photoUrl, castMember.asianwikiUrl, castMember.asianwikiUrl, personId)
+          .run(importedArtwork(existingPerson.photo_url, castMember.photoUrl), castMember.asianwikiUrl, castMember.asianwikiUrl, personId)
       }
       const prior = db.prepare('SELECT id FROM credits WHERE title_id=? AND person_id=?').get(titleId, personId)
       setCredit(titleId, personId, castMember.characterName, castMember.role, castMember.billingOrder)
@@ -345,12 +485,18 @@ export function importAsianWiki(preview: {
   }
 }
 
+function importedArtwork(current: string, incoming: string) {
+  return !incoming || hasStoredArtwork(current) || /^data:image\//i.test(current) ? current : incoming
+}
+
 function mapTitle(row: any) {
   return {
     id: row.id, name: row.name, type: row.type, year: row.year, status: row.status,
     episodesWatched: row.episodes_watched, episodesTotal: row.episodes_total, rating: row.rating,
     posterUrl: row.poster_url, asianwikiUrl: row.asianwiki_url, notes: row.notes,
     castCount: row.cast_count, updatedAt: row.updated_at,
+    wikidataId: row.wikidata_id ?? undefined,
+    wikimediaArticles: row.articles ? JSON.parse(row.articles) as WikimediaArticle[] : undefined,
   }
 }
 
@@ -358,6 +504,8 @@ function mapPerson(row: any) {
   return {
     id: row.id, name: row.name, photoUrl: row.photo_url, asianwikiUrl: row.asianwiki_url,
     notes: row.notes, favorite: Boolean(row.favorite), titleCount: row.title_count,
+    wikidataId: row.wikidata_id ?? undefined,
+    artworkCredit: row.file_url ? { fileUrl: row.file_url, author: row.author, license: row.license, licenseUrl: row.license_url } : undefined,
   }
 }
 

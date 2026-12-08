@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { BarChart3, Clapperboard, Download, ExternalLink, Film, Grid3X3, LayoutDashboard, Network, Plus, Search, Star, Tag, Tv, UserRound, UsersRound, X } from 'lucide-react'
+import { BarChart3, Clapperboard, Download, ExternalLink, Film, Grid3X3, Image, LayoutDashboard, Network, Plus, Search, Star, Tag, Tv, UserRound, UsersRound, X } from 'lucide-react'
 import { api } from './api'
 import { Artwork } from './components/Artwork'
 import { PersonForm } from './components/PersonForm'
 import { TitleForm } from './components/TitleForm'
-import { ImportAsianWiki } from './components/ImportAsianWiki'
+import { ImportTitle } from './components/ImportTitle'
+import { LibraryArtwork } from './components/LibraryArtwork'
 import type { Person, PersonDraft, Snapshot, Title, TitleDraft, WatchStatus } from './types'
 
 type View = 'dashboard' | 'library' | 'people'
@@ -18,6 +19,7 @@ export default function App() {
   const [editingTitle, setEditingTitle] = useState<Title | null | undefined>(undefined)
   const [editingPerson, setEditingPerson] = useState<Person | null | undefined>(undefined)
   const [importing, setImporting] = useState(false)
+  const [managingArtwork, setManagingArtwork] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
 
@@ -67,7 +69,7 @@ export default function App() {
       {error && <div className="error-banner">{error}<button onClick={() => setError('')}>Dismiss</button></div>}
       {loading ? <div className="loading"><Clapperboard /><span>Opening your library...</span></div> : <>
         {view === 'dashboard' && <Dashboard data={data} openTitle={setEditingTitle} openPerson={setEditingPerson} openPeople={openPeople} openLibrary={openLibrary} />}
-        {view === 'library' && <Library titles={filteredTitles} tags={data.tags} status={status} setStatus={setStatus} ratedOnly={ratedOnly} setRatedOnly={setRatedOnly} openTitle={setEditingTitle} />}
+        {view === 'library' && <Library titles={filteredTitles} tags={data.tags} status={status} setStatus={setStatus} ratedOnly={ratedOnly} setRatedOnly={setRatedOnly} openTitle={setEditingTitle} openArtwork={() => setManagingArtwork(true)} />}
         {view === 'people' && <People people={filteredPeople} credits={data.credits} titles={data.titles} openPerson={setEditingPerson} />}
       </>}
     </main>
@@ -79,7 +81,8 @@ export default function App() {
       onAddTitleLink={async (targetTitleId, episode, note) => { if (!editingTitle) return; await api.createTitleLink({ sourceTitleId: editingTitle.id, targetTitleId, episode, note }); await reload() }}
       onDeleteTitleLink={async (id) => { await api.deleteTitleLink(id); await reload() }} onOpenTitle={setEditingTitle} onOpenPerson={setEditingPerson} />}
     {editingPerson !== undefined && <PersonForm person={editingPerson || undefined} credits={data.credits} titles={data.titles} onClose={() => setEditingPerson(undefined)} onSave={savePerson} />}
-    {importing && <ImportAsianWiki onClose={() => setImporting(false)} onImported={async () => { await reload() }} />}
+    {importing && <ImportTitle onClose={() => setImporting(false)} onImported={async () => { await reload() }} />}
+    {managingArtwork && <LibraryArtwork data={data} onClose={() => setManagingArtwork(false)} onSaved={reload} />}
     <MobileNav view={view} setView={setView} openLibrary={openLibrary} openPeople={openPeople} />
   </div>
 }
@@ -109,7 +112,7 @@ function Dashboard({ data, openTitle, openPerson, openPeople, openLibrary }: { d
   </div>
 }
 
-function Library({ titles, tags, status, setStatus, ratedOnly, setRatedOnly, openTitle }: { titles: Title[]; tags: string[]; status: WatchStatus | 'all'; setStatus: (s: WatchStatus | 'all') => void; ratedOnly: boolean; setRatedOnly: (ratedOnly: boolean) => void; openTitle: (t: Title) => void }) {
+function Library({ titles, tags, status, setStatus, ratedOnly, setRatedOnly, openTitle, openArtwork }: { titles: Title[]; tags: string[]; status: WatchStatus | 'all'; setStatus: (s: WatchStatus | 'all') => void; ratedOnly: boolean; setRatedOnly: (ratedOnly: boolean) => void; openTitle: (t: Title) => void; openArtwork: () => void }) {
   const [type, setType] = useState<'all' | Title['type']>('all')
   const [sort, setSort] = useState<'year-desc' | 'year-asc' | 'updated' | 'rating' | 'title' | 'status'>('year-desc')
   const [selectedTags, setSelectedTags] = useState<string[]>([])
@@ -130,7 +133,7 @@ function Library({ titles, tags, status, setStatus, ratedOnly, setRatedOnly, ope
     return b.updatedAt.localeCompare(a.updatedAt)
   }), [titles, type, ratedOnly, selectedTags, sort])
   const availableTags = tags.filter((tag) => !selectedTags.includes(tag)).sort((a, b) => a.localeCompare(b))
-  return <div className="page"><PageTitle eyebrow="All titles" title="Your library" aside={`${visibleTitles.length} ${visibleTitles.length === 1 ? 'title' : 'titles'}`} />
+  return <div className="page"><PageTitle eyebrow="All titles" title="Your library" aside={`${visibleTitles.length} ${visibleTitles.length === 1 ? 'title' : 'titles'}`} action={<button className="button secondary" onClick={openArtwork}><Image />Artwork</button>} />
     <div className="library-controls"><div className="filter-tabs">{options.map((item) => <button className={status === item ? 'active' : ''} onClick={() => setStatus(item)} key={item}>{item === 'all' ? 'All' : titleCase(item)}</button>)}</div>
       <div className="library-selects"><label>Type<select value={type} onChange={(e) => setType(e.target.value as typeof type)}><option value="all">All types</option><option value="series">Series</option><option value="movie">Movies</option></select></label><label>Rating<select value={ratedOnly ? 'rated' : 'all'} onChange={(e) => setRatedOnly(e.target.value === 'rated')}><option value="all">All ratings</option><option value="rated">Rated only</option></select></label><label>Sort<select value={sort} onChange={(e) => setSort(e.target.value as typeof sort)}><option value="year-desc">Release year: newest</option><option value="year-asc">Release year: oldest</option><option value="updated">Recently updated</option><option value="rating">Rating: high to low</option><option value="title">Title: A–Z</option><option value="status">Status</option></select></label></div>
     </div>
@@ -165,7 +168,7 @@ function People({ people, credits, titles, openPerson }: { people: Person[]; cre
     <div className="people-grid">{sortedPeople.map((person) => { const links = creditsByPerson.get(person.id) || []; return <button className="person-card" key={person.id} onClick={() => openPerson(person)}><Artwork kind="person" src={person.photoUrl} name={person.name} /><div className="person-info"><div><strong>{person.name}{person.favorite && <Star className="favorite-star" />}</strong><span>{person.titleCount} linked {person.titleCount === 1 ? 'title' : 'titles'}</span>{person.notes && <small>{person.notes}</small>}</div><div className="person-titles">{links.slice(0, 3).map((credit) => <Artwork key={credit.id} src={titlesById.get(credit.titleId)?.posterUrl} name={credit.titleName} />)}</div></div></button>})}{!sortedPeople.length && <Empty title="No favorite people yet" copy="Open a person and mark them as a favorite." />}</div></div>
 }
 
-function PageTitle({ eyebrow, title, aside }: { eyebrow: string; title: string; aside?: string }) { return <div className="page-title"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1></div>{aside && <span>{aside}</span>}</div> }
+function PageTitle({ eyebrow, title, aside, action }: { eyebrow: string; title: string; aside?: string; action?: React.ReactNode }) { return <div className="page-title"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1></div>{aside && <span>{aside}</span>}{action}</div> }
 function Stat({ icon, label, value, detail, onClick }: { icon: React.ReactNode; label: string; value: string | number; detail: string; onClick?: () => void }) {
   const content = <><div className="stat-icon">{icon}</div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></>
   return onClick ? <button type="button" className="stat stat-link" onClick={onClick}>{content}</button> : <div className="stat">{content}</div>
